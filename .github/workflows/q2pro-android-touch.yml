@@ -14,7 +14,7 @@ env:
 jobs:
   build-android:
     name: Compile Q2PRO Android APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repo
@@ -28,7 +28,7 @@ jobs:
 
       - name: Install NDK, platform, build-tools and host tools
         run: |
-          # Android SDK jest preinstalowane na ubuntu-latest (bez akcji setup-android)
+          # Android SDK jest preinstalowane na obrazie runnera (bez akcji setup-android)
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           CT_BIN=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | tail -1)
@@ -36,9 +36,18 @@ jobs:
           which sdkmanager
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "ndk;${{ env.NDK_VERSION }}" "platforms;android-${{ env.COMPILE_SDK }}" "build-tools;34.0.0"
-          sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config cmake unzip wget python3-pip
-          sudo pip3 install --break-system-packages meson
+          # cmake, ninja i pkg-config sa preinstalowane na obrazie runnera; apt tylko jako zapas
+          for t in cmake ninja pkg-config unzip wget; do
+            command -v $t > /dev/null || NEED_APT=1
+          done
+          if [ -n "$NEED_APT" ]; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build pkg-config cmake unzip wget
+          fi
+          python3 -m pip install --user --break-system-packages meson || python3 -m pip install --user meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          meson --version
 
       - name: Get Q2PRO source
         run: |
