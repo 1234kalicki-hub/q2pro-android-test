@@ -26,11 +26,15 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install NDK, platform, build-tools and host tools
         run: |
+          # Android SDK jest preinstalowane na ubuntu-latest (bez akcji setup-android)
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          CT_BIN=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | tail -1)
+          export PATH="$CT_BIN:$PATH"
+          which sdkmanager
+          yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "ndk;${{ env.NDK_VERSION }}" "platforms;android-${{ env.COMPILE_SDK }}" "build-tools;34.0.0"
           sudo apt-get update
           sudo apt-get install -y ninja-build pkg-config cmake unzip wget python3-pip
