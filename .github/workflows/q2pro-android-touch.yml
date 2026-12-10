@@ -1,0 +1,707 @@
+name: Build Q2PRO Android APK (Touch HUD + Launcher)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "26.3.11579264"
+  SDL_VERSION: "2.30.2"
+  COMPILE_SDK: "34"
+  MIN_SDK: "24"
+
+jobs:
+  build-android:
+    name: Compile Q2PRO Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK, platform, build-tools and host tools
+        run: |
+          sdkmanager "ndk;${{ env.NDK_VERSION }}" "platforms;android-${{ env.COMPILE_SDK }}" "build-tools;34.0.0"
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config cmake unzip wget python3-pip
+          sudo pip3 install --break-system-packages meson
+
+      - name: Get Q2PRO source
+        run: |
+          # Jesli repo to fork Q2PRO - uzyj go, w przeciwnym razie pobierz oficjalny
+          if [ -f meson.build ] && [ -f src/unix/system.c ]; then
+            Q2SRC="$GITHUB_WORKSPACE"
+          else
+            git clone --depth 1 https://github.com/q2pro/q2pro.git "$GITHUB_WORKSPACE/q2pro-src"
+            Q2SRC="$GITHUB_WORKSPACE/q2pro-src"
+          fi
+          echo "Q2SRC=$Q2SRC" >> "$GITHUB_ENV"
+          echo "NDK_ROOT=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Build SDL2 for Android (arm64-v8a)
+        run: |
+          wget -q https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL2-${SDL_VERSION}.zip -O sdl2.zip
+          unzip -q sdl2.zip
+
+          cmake -S SDL2-${SDL_VERSION} -B sdl-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-${{ env.MIN_SDK }} \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/sdl-install"
+          cmake --build sdl-build
+          cmake --install sdl-build
+
+          ls -la sdl-install/lib
+          test -f sdl-install/lib/libSDL2.so
+          test -f sdl-install/lib/pkgconfig/sdl2.pc
+
+      - name: Patch Q2PRO (engine as libmain.so + SDL_main)
+        run: |
+          cd "$Q2SRC"
+          python3 - <<'PYEOF'
+          p = 'meson.build'
+          s = open(p).read()
+          n = s.replace("executable('q2pro', common_src, client_src, refresh_src,",
+                        "shared_library('main', common_src, client_src, refresh_src,")
+          assert n != s, "meson.build patch failed"
+          open(p, 'w').write(n)
+
+          p = 'src/unix/system.c'
+          s = open(p).read()
+          n = s.replace("int main(int argc, char **argv)",
+                        "__attribute__((visibility(\"default\"))) int SDL_main(int argc, char **argv)")
+          assert n != s, "system.c patch failed"
+          open(p, 'w').write(n)
+          PYEOF
+
+      - name: Cross-compile Q2PRO (libmain.so + game library)
+        run: |
+          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+
+          cat > "$GITHUB_WORKSPACE/android-cross.txt" <<CROSSEOF
+          [binaries]
+          c = '$TOOLCHAIN/bin/aarch64-linux-android${{ env.MIN_SDK }}-clang'
+          ar = '$TOOLCHAIN/bin/llvm-ar'
+          strip = '$TOOLCHAIN/bin/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [properties]
+          needs_exe_wrapper = true
+          pkg_config_libdir = ['$GITHUB_WORKSPACE/sdl-install/lib/pkgconfig']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          CROSSEOF
+
+          cd "$Q2SRC"
+          meson setup build-android --cross-file "$GITHUB_WORKSPACE/android-cross.txt" \
+            --buildtype=release \
+            -Dsystem-wide=false \
+            -Dsdl2=enabled -Dsoftware-sound=enabled \
+            -Dx11=disabled -Dwayland=disabled \
+            -Dopenal=disabled -Dlibpng=disabled -Dlibjpeg=disabled \
+            -Dlibcurl=disabled -Davcodec=disabled \
+            -Dzlib=enabled
+
+          ninja -C build-android libmain.so gamearm64.so
+          "$TOOLCHAIN/bin/llvm-strip" build-android/libmain.so build-android/gamearm64.so
+          ls -la build-android/*.so
+
+      - name: Prepare Android project (SDL Java + native libs + assets)
+        run: |
+          P=android-project/app/src/main
+          mkdir -p $P/java/org/q2pro/android $P/res/layout $P/jniLibs/arm64-v8a $P/assets/baseq2
+
+          # Java SDL2 (musi byc ta sama wersja co libSDL2.so)
+          cp -r SDL2-${SDL_VERSION}/android-project/app/src/main/java/org android-project/app/src/main/java/
+
+          # biblioteki natywne
+          cp sdl-install/lib/libSDL2.so          $P/jniLibs/arm64-v8a/libSDL2.so
+          cp "$Q2SRC/build-android/libmain.so"   $P/jniLibs/arm64-v8a/libmain.so
+          # DLL gry musi miec prefiks lib*.so, zeby Android go wypakowal
+          cp "$Q2SRC/build-android/gamearm64.so" $P/jniLibs/arm64-v8a/libgamearm64.so
+
+          # menu Q2PRO (silnik szuka q2pro.menu w baseq2)
+          cp "$Q2SRC/src/client/ui/q2pro.menu" $P/assets/baseq2/q2pro.menu
+
+          # konfiguracja dotykowa (nadpisywana przy kazdym starcie launchera)
+          cat > $P/assets/baseq2/touch.cfg <<'EOF'
+          bind w "+forward"
+          bind s "+back"
+          bind a "+moveleft"
+          bind d "+moveright"
+          bind SPACE "+moveup"
+          bind c "+movedown"
+          bind CTRL "+attack"
+          bind q "weapnext"
+          bind TAB "inven"
+          bind ENTER "invuse"
+          set freelook "1"
+          set lookspring "0"
+          set allow_download "1"
+          set allow_download_maps "1"
+          set allow_download_models "1"
+          set allow_download_sounds "1"
+          set allow_download_players "1"
+          set allow_download_textures "1"
+          set allow_download_others "1"
+          EOF
+
+      - name: Generate Launcher and Touch HUD
+        run: |
+          P=android-project/app/src/main
+
+          cat > $P/res/layout/activity_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#121212">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="20dp">
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="Q2PRO Android Launcher"
+                      android:textColor="#FFFFFF"
+                      android:textSize="22sp"
+                      android:textStyle="bold"
+                      android:layout_marginBottom="12dp"/>
+
+                  <TextView
+                      android:id="@+id/statusText"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:textColor="#CCCCCC"
+                      android:layout_marginBottom="8dp"/>
+
+                  <Button
+                      android:id="@+id/btnImport"
+                      android:layout_width="match_parent"
+                      android:layout_height="48dp"
+                      android:text="Importuj pak0.pak / pliki .pak"
+                      android:layout_marginBottom="16dp"/>
+
+                  <Spinner
+                      android:id="@+id/modeSpinner"
+                      android:layout_width="match_parent"
+                      android:layout_height="48dp"
+                      android:background="#2A2A2A"
+                      android:layout_marginBottom="12dp"/>
+
+                  <EditText
+                      android:id="@+id/customIpInput"
+                      android:layout_width="match_parent"
+                      android:layout_height="48dp"
+                      android:hint="IP:Port serwera (np. 192.168.1.50:27910)"
+                      android:inputType="textUri"
+                      android:textColor="#FFFFFF"
+                      android:textColorHint="#777777"
+                      android:background="#222222"
+                      android:padding="10dp"
+                      android:layout_marginBottom="20dp"/>
+
+                  <Button
+                      android:id="@+id/btnPlay"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:text="URUCHOM GRE"
+                      android:backgroundTint="#D32F2F"
+                      android:textColor="#FFFFFF"
+                      android:textStyle="bold"/>
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat > $P/java/org/q2pro/android/LauncherActivity.java <<'EOF'
+          package org.q2pro.android;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.view.View;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.Spinner;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.Locale;
+
+          public class LauncherActivity extends Activity {
+              private static final int REQ_IMPORT = 42;
+
+              private TextView statusText;
+              private Spinner modeSpinner;
+              private EditText ipInput;
+
+              private final String[] modes = {
+                  "Menu glowne Q2PRO",
+                  "Nowa gra (singleplayer, base1)",
+                  "Polacz z serwerem (wpisz IP ponizej)"
+              };
+
+              private File dataDir() {
+                  File d = getExternalFilesDir(null);
+                  return d != null ? d : getFilesDir();
+              }
+
+              private File baseDir() {
+                  File b = new File(dataDir(), "baseq2");
+                  b.mkdirs();
+                  return b;
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_launcher);
+
+                  statusText = findViewById(R.id.statusText);
+                  modeSpinner = findViewById(R.id.modeSpinner);
+                  ipInput = findViewById(R.id.customIpInput);
+                  Button btnImport = findViewById(R.id.btnImport);
+                  Button btnPlay = findViewById(R.id.btnPlay);
+
+                  modeSpinner.setAdapter(new ArrayAdapter<>(this,
+                          android.R.layout.simple_spinner_dropdown_item, modes));
+
+                  btnImport.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      startActivityForResult(i, REQ_IMPORT);
+                  });
+
+                  btnPlay.setOnClickListener(v -> startGame());
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refreshStatus();
+              }
+
+              private void refreshStatus() {
+                  File pak = new File(baseDir(), "pak0.pak");
+                  if (pak.exists()) {
+                      statusText.setText("pak0.pak: OK (" + (pak.length() / (1024 * 1024)) + " MB)\n"
+                              + "Folder gry: " + baseDir());
+                  } else {
+                      statusText.setText("Brak pak0.pak! Zaimportuj go przyciskiem ponizej\n"
+                              + "(lub wgraj reczne do: " + baseDir() + ")");
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req == REQ_IMPORT && res == RESULT_OK && data != null && data.getData() != null) {
+                      importFile(data.getData());
+                  }
+              }
+
+              private void importFile(final Uri uri) {
+                  String name = null;
+                  try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (idx >= 0) name = c.getString(idx);
+                      }
+                  } catch (Exception ignored) {}
+
+                  if (name == null) name = "pak0.pak";
+                  name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                  String lower = name.toLowerCase(Locale.ROOT);
+                  if (!lower.endsWith(".pak") && !lower.endsWith(".pkz")) {
+                      Toast.makeText(this, "Wybierz plik .pak lub .pkz", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+
+                  final String outName = lower;
+                  Toast.makeText(this, "Kopiuje " + outName + " ...", Toast.LENGTH_SHORT).show();
+                  new Thread(() -> {
+                      String msg;
+                      try (InputStream in = getContentResolver().openInputStream(uri);
+                           OutputStream out = new FileOutputStream(new File(baseDir(), outName))) {
+                          byte[] buf = new byte[1 << 16];
+                          int n;
+                          while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                          msg = "Zaimportowano: " + outName;
+                      } catch (Exception e) {
+                          msg = "Blad importu: " + e.getMessage();
+                      }
+                      final String m = msg;
+                      runOnUiThread(() -> {
+                          Toast.makeText(LauncherActivity.this, m, Toast.LENGTH_LONG).show();
+                          refreshStatus();
+                      });
+                  }).start();
+              }
+
+              // kopiuje assets/baseq2/* do folderu gry (nadpisuje touch.cfg, q2pro.menu)
+              private void installAssets() throws IOException {
+                  String[] files = getAssets().list("baseq2");
+                  if (files == null) return;
+                  for (String f : files) {
+                      try (InputStream in = getAssets().open("baseq2/" + f);
+                           OutputStream out = new FileOutputStream(new File(baseDir(), f))) {
+                          byte[] buf = new byte[1 << 14];
+                          int n;
+                          while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      }
+                  }
+              }
+
+              private void startGame() {
+                  int mode = modeSpinner.getSelectedItemPosition();
+                  String ip = ipInput.getText().toString().trim();
+
+                  if (!new File(baseDir(), "pak0.pak").exists()) {
+                      Toast.makeText(this, "Najpierw zaimportuj pak0.pak", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  if (mode == 2 && ip.isEmpty()) {
+                      Toast.makeText(this, "Wpisz adres serwera", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  try {
+                      installAssets();
+                  } catch (IOException e) {
+                      Toast.makeText(this, "Blad kopiowania plikow: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                      return;
+                  }
+
+                  Intent intent = new Intent(this, Q2ProGameActivity.class);
+                  intent.putExtra("MODE", mode);
+                  intent.putExtra("SERVER_IP", ip);
+                  startActivity(intent);
+              }
+          }
+          EOF
+
+          cat > $P/java/org/q2pro/android/Q2ProGameActivity.java <<'EOF'
+          package org.q2pro.android;
+
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+
+          import org.libsdl.app.SDLActivity;
+
+          import java.io.File;
+          import java.util.ArrayList;
+
+          public class Q2ProGameActivity extends SDLActivity {
+              private static final float LOOK_SCALE = 0.7f;
+
+              private boolean menuMode = true;
+              private Button menuBtn;
+
+              private File dataDir() {
+                  File d = getExternalFilesDir(null);
+                  return d != null ? d : getFilesDir();
+              }
+
+              @Override
+              protected String[] getArguments() {
+                  int mode = getIntent().getIntExtra("MODE", 0);
+                  String ip = getIntent().getStringExtra("SERVER_IP");
+
+                  ArrayList<String> a = new ArrayList<>();
+                  // sciezki danych i biblioteka gry (wypakowana z APK)
+                  a.add("+set"); a.add("basedir"); a.add(dataDir().getAbsolutePath());
+                  a.add("+set"); a.add("sys_forcegamelib");
+                  a.add(getApplicationInfo().nativeLibraryDir + "/libgamearm64.so");
+                  // GLES 3.0 - renderer shaderowy Q2PRO
+                  a.add("+set"); a.add("gl_profile"); a.add("es3.0");
+                  a.add("+set"); a.add("vid_fullscreen"); a.add("1");
+                  a.add("+exec"); a.add("touch.cfg");
+
+                  if (mode == 1) {
+                      a.add("+map"); a.add("base1");
+                  } else if (mode == 2 && ip != null && !ip.isEmpty()) {
+                      a.add("+connect"); a.add(ip);
+                  }
+                  return a.toArray(new String[0]);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  menuMode = getIntent().getIntExtra("MODE", 0) == 0;
+                  addTouchOverlay();
+              }
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              private void addTouchOverlay() {
+                  FrameLayout overlay = new FrameLayout(this);
+
+                  // warstwa "rozgladanie" / kursor menu - pod przyciskami
+                  View look = new View(this);
+                  look.setOnTouchListener(new LookTouch());
+                  overlay.addView(look, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  int bl = Gravity.BOTTOM | Gravity.START;
+                  int br = Gravity.BOTTOM | Gravity.END;
+                  int tr = Gravity.TOP | Gravity.END;
+
+                  // ruch WASD (lewy dolny rog)
+                  addKey(overlay, "W", KeyEvent.KEYCODE_W, 60, bl, 85, 0, 0, 150);
+                  addKey(overlay, "S", KeyEvent.KEYCODE_S, 60, bl, 85, 0, 0, 20);
+                  addKey(overlay, "A", KeyEvent.KEYCODE_A, 60, bl, 20, 0, 0, 85);
+                  addKey(overlay, "D", KeyEvent.KEYCODE_D, 60, bl, 150, 0, 0, 85);
+
+                  // akcje (prawy dolny rog)
+                  addKey(overlay, "FIRE", KeyEvent.KEYCODE_CTRL_LEFT, 90, br, 0, 0, 25, 25);
+                  addKey(overlay, "JUMP", KeyEvent.KEYCODE_SPACE, 64, br, 0, 0, 25, 125);
+                  addKey(overlay, "WEAP", KeyEvent.KEYCODE_Q, 56, br, 0, 0, 100, 125);
+                  addKey(overlay, "DUCK", KeyEvent.KEYCODE_C, 56, br, 0, 0, 130, 40);
+
+                  // gorny pasek
+                  addKey(overlay, "USE", KeyEvent.KEYCODE_ENTER, 52, tr, 0, 8, 196, 0);
+                  addKey(overlay, "INV", KeyEvent.KEYCODE_TAB, 52, tr, 0, 8, 138, 0);
+                  addKey(overlay, "CON", KeyEvent.KEYCODE_GRAVE, 52, tr, 0, 8, 80, 0);
+
+                  menuBtn = makeButton(menuMode ? "CLOSE" : "MENU", 0x88D32F2F);
+                  FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(dp(60), dp(44));
+                  mp.gravity = tr;
+                  mp.setMargins(0, dp(8), dp(12), 0);
+                  menuBtn.setOnTouchListener((v, e) -> {
+                      if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                          tapKey(KeyEvent.KEYCODE_ESCAPE);
+                          menuMode = !menuMode;
+                          menuBtn.setText(menuMode ? "CLOSE" : "MENU");
+                      }
+                      return true;
+                  });
+                  overlay.addView(menuBtn, mp);
+
+                  addContentView(overlay, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
+              private Button makeButton(String text, int color) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setTextSize(11);
+                  b.setAllCaps(false);
+                  b.setPadding(0, 0, 0, 0);
+                  b.setTextColor(0xFFFFFFFF);
+                  b.setBackgroundColor(color);
+                  return b;
+              }
+
+              private void addKey(FrameLayout parent, String label, final int keyCode, int sizeDp,
+                                  int gravity, int mLeft, int mTop, int mRight, int mBottom) {
+                  Button b = makeButton(label, label.equals("FIRE") ? 0x88D32F2F : 0x66333333);
+                  FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp));
+                  p.gravity = gravity;
+                  p.setMargins(dp(mLeft), dp(mTop), dp(mRight), dp(mBottom));
+                  b.setOnTouchListener((v, e) -> {
+                      switch (e.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                              onNativeKeyDown(keyCode);
+                              break;
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_CANCEL:
+                              onNativeKeyUp(keyCode);
+                              break;
+                          default:
+                              break;
+                      }
+                      return true;
+                  });
+                  parent.addView(b, p);
+              }
+
+              private void tapKey(int keyCode) {
+                  onNativeKeyDown(keyCode);
+                  onNativeKeyUp(keyCode);
+              }
+
+              // Rozgladanie przeciaganiem (w grze) albo kursor/klik (w menu)
+              private class LookTouch implements View.OnTouchListener {
+                  private int pointerId = -1;
+                  private float lastX, lastY;
+
+                  @Override
+                  public boolean onTouch(View v, MotionEvent e) {
+                      int action = e.getActionMasked();
+                      int idx = e.getActionIndex();
+
+                      switch (action) {
+                          case MotionEvent.ACTION_DOWN:
+                          case MotionEvent.ACTION_POINTER_DOWN:
+                              if (pointerId == -1) {
+                                  pointerId = e.getPointerId(idx);
+                                  lastX = e.getX(idx);
+                                  lastY = e.getY(idx);
+                                  if (menuMode) {
+                                      onNativeMouse(0, MotionEvent.ACTION_MOVE, lastX, lastY, false);
+                                      onNativeMouse(1, MotionEvent.ACTION_DOWN, lastX, lastY, false);
+                                  }
+                              }
+                              break;
+
+                          case MotionEvent.ACTION_MOVE: {
+                              int pi = e.findPointerIndex(pointerId);
+                              if (pi < 0) break;
+                              float x = e.getX(pi), y = e.getY(pi);
+                              if (menuMode) {
+                                  onNativeMouse(1, MotionEvent.ACTION_MOVE, x, y, false);
+                              } else {
+                                  onNativeMouse(0, MotionEvent.ACTION_MOVE,
+                                          (x - lastX) * LOOK_SCALE, (y - lastY) * LOOK_SCALE, true);
+                              }
+                              lastX = x;
+                              lastY = y;
+                              break;
+                          }
+
+                          case MotionEvent.ACTION_UP:
+                          case MotionEvent.ACTION_POINTER_UP:
+                          case MotionEvent.ACTION_CANCEL:
+                              if (pointerId != -1 && (action == MotionEvent.ACTION_UP
+                                      || action == MotionEvent.ACTION_CANCEL
+                                      || e.getPointerId(idx) == pointerId)) {
+                                  if (menuMode) {
+                                      onNativeMouse(0, MotionEvent.ACTION_UP, lastX, lastY, false);
+                                  }
+                                  pointerId = -1;
+                              }
+                              break;
+
+                          default:
+                              break;
+                      }
+                      return true;
+                  }
+              }
+          }
+          EOF
+
+      - name: Generate AndroidManifest and Gradle files
+        run: |
+          P=android-project/app/src/main
+
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+
+              <application
+                  android:label="Q2PRO Touch"
+                  android:allowBackup="false"
+                  android:extractNativeLibs="true"
+                  android:usesCleartextTraffic="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+                  <activity
+                      android:name=".LauncherActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".Q2ProGameActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensorLandscape"
+                      android:launchMode="singleTask"
+                      android:configChanges="keyboard|keyboardHidden|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > android-project/build.gradle <<'EOF'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.2.2' }
+          }
+          allprojects {
+              repositories { google(); mavenCentral() }
+          }
+          EOF
+
+          echo "include ':app'" > android-project/settings.gradle
+
+          cat > android-project/app/build.gradle <<'EOF'
+          apply plugin: 'com.android.application'
+          android {
+              namespace 'org.q2pro.android'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "org.q2pro.android"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              packaging {
+                  jniLibs { useLegacyPackaging = true }
+              }
+              buildTypes {
+                  debug { debuggable true }
+              }
+          }
+          EOF
+
+      - name: Build Android APK
+        run: |
+          cd android-project
+          gradle wrapper --gradle-version 8.5
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Q2PRO Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: q2pro-android-touch-apk
+          path: android-project/app/build/outputs/apk/debug/*.apk
