@@ -87,7 +87,11 @@ jobs:
           n = s.replace("int main(int argc, char **argv)",
                         "__attribute__((visibility(\"default\"))) int SDL_main(int argc, char **argv)")
           assert n != s, "system.c patch failed"
-          open(p, 'w').write(n)
+          # bionic nie ma makra DTTOIF
+          n2 = n.replace("#include <dirent.h>",
+                         "#include <dirent.h>\n#ifndef DTTOIF\n#define DTTOIF(dt) ((dt) << 12)\n#endif", 1)
+          assert n2 != n, "DTTOIF patch failed"
+          open(p, 'w').write(n2)
           PYEOF
 
       - name: Cross-compile Q2PRO (libmain.so + game library)
